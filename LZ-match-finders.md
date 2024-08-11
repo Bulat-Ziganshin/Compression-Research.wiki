@@ -35,5 +35,27 @@ We can start by prefetching data for larger layers first and processing them las
 4. Process 3/4-byte layer
 5. Process 5+-byte layer
 
-But prefetching from L3$/memory requires special caution...
+But with 32 KB/core (thus 16 KB/thread) L1$ in some modern CPUs,
+even MF for 3-byte matches (which needs to handle distances up to ~4KB) can't entirely reside in L1$.
+L2$ latency is usually 12-17 CPU cycles, so 50-100 commands can be executed between prefetch from L2$
+and actual data usage.
 
+It becomes even worse for L3$ and memory loads, e.g. in 50-100 ns of the typical RAM latency a CPU can execute
+about 1000 commands. Note that it doesn't necessarily mean that we are memory-bound!
+It's easily possible that 80% of positions don't have 5+-byte matches at all, and from those who have, 
+80% of fetches are served from L3$ due to normal distribution.
+
+But if we don't want to lose time waiting for RAM, we have to overlap the handling of adjacent positions.
+Let's see - RAM delay is 50-100 ns, with a large dictionary we may need to make second RAM access for the page walk,
+and on top of it we need at least two fetches - first into the hash table and second into the dictionary.
+So, it requires up to 400 ns, so without overlapping operations for multiple positions, we can process only 2.5 MB/s.
+
+A solution is to split the processing of each position into 3 stages:
+1. Prefetch the hash table.
+2. Find positions of potential matches in the hash table and update it. Prefetch match strings from the dictionary.
+3. Compute match lengths and output the results.
+
+Distance between the stages should be enough to get data even from the slowest RAM, e.g. 200 ns.
+Let's be brave and target the full MF speed of 50 MB/s per core, i.e. 20 ns per position.
+This means that we should operate on 20 positions simultaneously,
+i.e. while prefetching for position N, process hash table for position N+10, and compute matches for position N+20.
