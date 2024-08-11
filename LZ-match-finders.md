@@ -9,6 +9,9 @@ except that compilers assume L1 hits, so we have to prefetch larger tables.
 2. Branchless (thus, lots of CMOVs).
 3. SIMD commands and thus SIMD-optimized match search structures.
 
+
+## MF layers
+
 Today, all but the fastest match finders are constructed from multiple layers that handle different match sizes, e.g.
 1. 2-byte MF with a single cell per hash value
 2. 3/4-byte MF with 4 cells/HV
@@ -20,7 +23,41 @@ These layers, except for the last one, are almost uniform, parameterized only by
 and actually, SIMD makes using more cells per HV much more desirable.
 
 We can write pretty generic code for 3 typical cases (single cell per multiple lengths is meaningless),
-plus another generic code for the last layer, and thus count the number of CPU commands in the entire MF.
+plus another generic code for the last layer, and then count the number of CPU commands in the entire MF.
+
+Let's start with the simplest one (single len / single cell):
+```C
+// Note: one line per CPU command
+src_bytes = src_8_bytes & 0xFFFF;
+crc = CRC32(src_bytes);
+hash_cell = crc & MASK;
+hash_value = hash_table[hash_cell];
+hash_match_bytes = hash_value & 0xFFFF;
+if (src_bytes == hash_match_bytes) {
+  match_pos_lowbits = hash_value >> 16;
+  match_pos = F(match_pos_lowbits); // TO DO
+  memcpy(&match_8_bytes, dict + match_pos, 8);
+  match_bytes = match_8_bytes & 0xFFFF;
+  if (src_bytes == match_bytes) {
+    output[0] = 2;
+    output[1] = match_pos;
+    output += 2;
+  }     
+}
+
+hash_value = cur_pos << 16;
+hash_value |= src_bytes;
+hash_table[hash_cell] = hash_value;
+```
+
+It's 16 commands plus the computation of F. The real code should be branchless
+by employing CMOV to update `output` only when both conditions are met.
+It's easily modified for finding matches of 3..8 bytes at distances up to ~16MB.
+The main difference from 2-byte case is to keep bits from `crc` in the hash table for quick filtering.
+
+
+
+## Prefetching
 
 And now, all we have to do is to properly order the commands (and prefetch the data in time).
 
