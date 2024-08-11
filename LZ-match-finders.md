@@ -25,7 +25,7 @@ and actually, SIMD makes using more cells per HV much more desirable.
 We can write pretty generic code for 3 typical cases (single cell per multiple lengths is meaningless),
 plus another generic code for the last layer, and then count the number of CPU commands in the entire MF.
 
-Let's start with the simplest one (single len / single cell):
+Let's start with the simplest one (**single len / single cell**):
 ```C
 // Note: one line per CPU command
 src_bytes = src_8_bytes & 0xFFFF;
@@ -35,7 +35,7 @@ hash_value = hash_table[hash_cell];
 hash_match_bytes = hash_value & 0xFFFF;
 if (src_bytes == hash_match_bytes) {
   match_pos_lowbits = hash_value >> 16;
-  match_pos = F(match_pos_lowbits); // TO DO
+  match_pos = F(cur_pos, match_pos_lowbits); // TO DO
   memcpy(&match_8_bytes, dict + match_pos, 8);
   match_bytes = match_8_bytes & 0xFFFF;
   if (src_bytes == match_bytes) {
@@ -54,6 +54,56 @@ It's 16 commands plus the computation of F. The real code should be branchless
 by employing CMOV to update `output` only when both conditions are met.
 It's easily modified for finding matches of 3..8 bytes at distances up to ~16MB.
 The main difference from 2-byte case is to keep bits from `crc` in the hash table for quick filtering.
+
+
+The next case is **single len / multiple cells**. With a little help from SIMD
+it can be implemented almost as easily (and work as fast) as the first case.
+The key point is that we need to handle only one length, so we can bail out
+on the first successful match. By filtering the hash table on e.g. 8 bits
+of the hash value, we can ensure that less than 1/256 of potential matches
+are lost (but can be restored by repeating the search cycle).
+```C
+// Note: one line per CPU command
+src_bytes = src_8_bytes & 0xFFFFFF;
+crc = CRC32(src_bytes);
+hash_cell = crc & MASK;
+
+simd_hash_value = hash_table[hash_cell];
+simd_cached_hash_bits = hash_value & simd_broadcast(0xFF000000);
+
+src_hash_bits = crc & 0xFF000000;
+simd_src_hash_bits = simd_broadcast(src_hash_bits);
+
+simd_mask = simd_cmpeq_dwords(simd_src_hash_bits, simd_cached_hash_bits);
+mask = simd_mov_mask_dwords(simd_mask);  // The lowest bit 1 corresponds to the first probable match
+
+match_num = NUMBER_OF_THE_LOWEST_BIT_SET[mask];  // a bit longer sequence if the mask has more than 4-8 bits
+hash_value = simd_hash_value[match_num];  // SIMD extract command
+
+match_pos_lowbits = hash_value & 0xFFFFFF;
+match_pos = F(cur_pos, match_pos_lowbits); // TO DO
+memcpy(&match_8_bytes, dict + match_pos, 8);
+match_bytes = match_8_bytes & 0xFFFFFF;
+
+if (src_bytes == match_bytes) {
+  output[0] = 3;
+  output[1] = match_pos;
+  output += 2;
+}     
+
+hash_value = cur_pos & 0xFFFFFF;
+hash_value |= src_hash_bits;
+simd_hash_value = move_dword_up(simd_hash_value);
+simd_hash_value[0] = hash_value;  // SIMD insert command
+hash_table[hash_cell] = simd_hash_value;
+```
+
+Now, it's 23 commands plus F. If we are going to handle a 32-byte hash line (e.g. 8 match candidates `*` 4 bytes each)
+using plain SSE, this will add only about 10 commands to this sequence. 
+Overall, each code sequence handling single len requires 20-40 commands,
+and even 4 of them (handling individually the lengths 2, 3, 4 and 5) will be 100-150 commands total.
+If the last MF layer can be managed in less than 100 commands, the entire match finder will have 250 commands at most,
+which means handling 100 MB/s per core on a 5 GHz Zen4-class cpu.
 
 
 
