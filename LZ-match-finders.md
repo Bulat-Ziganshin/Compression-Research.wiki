@@ -1,7 +1,7 @@
 LZ match finders can be classified into two types:
-1. Fast (for greedy/lazy parsing), where we skip over match contents, so they are more latency-bound
+1. Fast (for greedy/lazy parsing), where we skip over match contents, so they are more latency-bound.
 2. Full (for optimal parsing), where we can (and should) make it throughput-bound, 
-and since they make the most sense with large dictionaries, this means memory bandwidth-bound
+and since they make the most sense with large dictionaries, this means memory bandwidth-bound.
 
 To optimize computations, we should use the following (usual) techniques:
 1. ILP and MLP (instruction/memory parallelism). Note that a compiler mostly handles it, 
@@ -10,7 +10,7 @@ except that compilers assume L1 hits, so we have to prefetch larger tables.
 3. SIMD commands and thus SIMD-optimized match search structures.
 
 
-## MF layers
+# Match finder layers
 
 Today, all but the fastest match finders are constructed from multiple layers that handle different match sizes, e.g.
 1. 2-byte MF with a single cell per hash value
@@ -24,6 +24,9 @@ and actually, SIMD makes using more cells per HV much more desirable.
 
 We can write pretty generic code for 3 typical cases (single cell per multiple lengths is meaningless),
 plus another generic code for the last layer, and then count the number of CPU commands in the entire MF.
+
+
+## Single len / single cell match finder
 
 Let's start with the simplest one (**single len / single cell**):
 ```C
@@ -55,6 +58,9 @@ by employing CMOV to update `output` only when both conditions are met.
 It's easily modified for finding matches of 3..8 bytes at distances up to ~16MB.
 The main difference from 2-byte case is to keep bits from `crc` in the hash table for quick filtering.
 
+
+
+## Single len / multiple cells match finder
 
 The next case is **single len / multiple cells**. With a little help from SIMD
 it can be implemented almost as easily (and work as fast) as the first case.
@@ -107,7 +113,9 @@ which means handling 100 MB/s per core on a 5 GHz Zen4-class cpu.
 
 
 
-## Prefetching
+# Prefetching
+
+## Prefetching for optimal parsing
 
 And now, all we have to do is to properly order the commands (and prefetch the data in time).
 
@@ -146,3 +154,19 @@ Distance between the stages should be enough to get data even from the slowest R
 Let's be brave and target the full MF speed of 50 MB/s per core, i.e. 20 ns per position.
 This means that we should operate on 20 positions simultaneously,
 i.e. while prefetching for position N, process hash table for position N+10, and compute matches for position N+20.
+
+Hash table data prefetched into L1$ for each position includes one cache line (64 bytes) for each MF layer,
+plus up to 512 bytes for the last layer (size of 64 cells * 8 bytes).
+Dictionary data includes at average 1 (?) potential match per position, which I will count as 128 bytes.
+
+We should prefetch HT data for 10 positions, and dictionary data for another 10 positions, so together
+they will occupy a few KB of L1$. This changes usage of L1$ from "place where most frequent data reside"
+to "transient space for data read from RAM and slower caches".
+
+For higher search lengths and high-compressible data, 12 KB of L1$ may become not enough.
+We can further optimize data access by prefetching data into L2 (or L3?) cache 10-20 positions ahead
+and then prefetching them into L1$ just 1 or 2 positions prior to actual usage.
+
+
+## Prefetching for lazy/greedy parsing
+
