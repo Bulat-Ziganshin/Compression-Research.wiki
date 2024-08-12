@@ -22,20 +22,55 @@ These layers, except for the last one, are almost uniform, parameterized only by
 2. Single or many cells per HV. Multiple cells case is better handled by SIMD,
 and actually, SIMD makes using more cells per HV much more desirable.
 
+
+# MF implementations
+
 We can write pretty generic code for 3 typical cases (single cell per multiple lengths is meaningless),
 plus another generic code for the last layer, and then count the number of CPU commands in the entire MF.
 
 
-## Single len / single cell match finder
+## Single cell w/o caching
 
-Let's start with the simplest one (**single len / single cell**):
+Let's start with the simplest one:
+```C
+// Note: one line per CPU command
+src_bytes = src_8_bytes & 0xFFFFFF;
+crc = CRC32(src_bytes);
+hash_cell = crc & MASK;
+
+match_pos = hash_table[hash_cell];
+memcpy(&match_8_bytes, dict + match_pos, 8);
+match_bytes = match_8_bytes & 0xFFFFFF;
+
+output[0] = 3;
+output[1] = match_pos;
+if (EQUALLY_LIKELY(src_bytes == match_bytes))  output += 2;  // 3 commands: CMP+ADD+CMOV
+
+hash_table[hash_cell] = cur_pos;
+```
+
+It's 12 commands, of those only 4 commands are required for HT update w/o searching.
+We should somehow force the compiler to generate CMOV to make the code branchless.
+It's easily modified for finding matches of 2..8 bytes
+(and we can drop two commands doing `& 0xFFFFFF` for 2-byte and 4-byte cases).
+For shorter matches (2..4 bytes), we can store only the 2 lowest bytes of pos in the hash table,
+by the price of a few extra commands to compute the full 4 bytes of pos.
+
+
+
+## Single cell
+
+Let's add caching to the soup
+(it may be useful to replace online fetch from the dictionary with prefetch from HT, see Lazy case):
 ```C
 // Note: one line per CPU command
 src_bytes = src_8_bytes & 0xFFFF;
 crc = CRC32(src_bytes);
 hash_cell = crc & MASK;
+
 hash_value = hash_table[hash_cell];
 hash_match_bytes = hash_value & 0xFFFF;
+
 if (src_bytes == hash_match_bytes) {
   match_pos_lowbits = hash_value >> 16;
   match_pos = F(cur_pos, match_pos_lowbits); // TO DO
@@ -53,17 +88,17 @@ hash_value |= src_bytes;
 hash_table[hash_cell] = hash_value;
 ```
 
-It's 16 commands plus the computation of F. The real code should be branchless
-by employing CMOV to update `output` only when both conditions are met.
+It's 16 commands plus the computation of F, and only 6 commands for the pure HT update.
+Again, the real code should be made branchless by using CMOV for `output += 2`.
 It's easily modified for finding matches of 3..8 bytes at distances up to ~16MB.
 The main difference from 2-byte case is to keep bits from `crc` in the hash table for quick filtering.
 
 
 
-## Single len / multiple cells match finder
+## Single len with multiple cells
 
-The next case is **single len / multiple cells**. With a little help from SIMD
-it can be implemented almost as easily (and work as fast) as the first case.
+With a little help from SIMD this case
+can be implemented almost as easily (and work almost as fast) as in the previous case.
 The key point is that we need to handle only one length, so we can bail out
 on the first successful match. By filtering the hash table on e.g. 8 bits
 of the hash value, we can ensure that less than 1/256 of potential matches
@@ -104,8 +139,9 @@ simd_hash_value[0] = hash_value;  // SIMD insert command
 hash_table[hash_cell] = simd_hash_value;
 ```
 
-Now, it's 23 commands plus F. If we are going to handle a 32-byte hash line (e.g. 8 match candidates `*` 4 bytes each)
-using plain SSE, this will add only about 10 commands to this sequence. 
+Now, it's 23 commands plus F, and only 9 commands for the pure HT update.
+If we are going to handle a 32-byte hash line (e.g. 8 match candidates `*` 4 bytes each)
+using plain SSE, this will add only about 10 commands to this sequence (3-5 commands to the pure HT update).
 Overall, each code sequence handling single len requires 20-40 commands,
 and even 4 of them (handling individually the lengths 2, 3, 4 and 5) will be 100-150 commands total.
 If the last MF layer can be managed in less than 100 commands, the entire match finder will have 250 commands at most,
