@@ -29,9 +29,9 @@ We can write pretty generic code for 3 typical cases (single cell per multiple l
 plus another generic code for the last layer, and then count the number of CPU commands in the entire MF.
 
 
-## Single cell w/o caching
+## Single cell
 
-Let's start with the simplest one:
+Let's start with the simplest case:
 ```C
 // Note: one line per CPU command
 src_bytes = src_8_bytes & 0xFFFFFF;
@@ -58,9 +58,49 @@ by the price of a few extra commands to compute the full 4 bytes of pos.
 
 
 
-## Single cell
+## Multiple cells for multiple lens
 
-Let's add caching to the soup
+Let's extend our simplest code with 2 features:
+* multiple cells per single hash value
+* match length computation
+```C
+// Note: one line per CPU command
+src_bytes = src_8_bytes & 0xFFFFFF;
+crc = CRC32(src_bytes);
+hash_cell = crc & MASK;
+prev_len = MIN_MATCHLEN - 1;
+
+for(i = 0..NUM_CELLS-1) {
+  tmp = hash_table[hash_cell][i];
+  hash_table[hash_cell][i] = match_pos,  match_pos = tmp;
+
+  if (SCALAR) {
+    memcpy(&match_8_bytes, dict + match_pos, 8);
+    xor_8_bytes = src_8_bytes ^ match_8_bytes;
+    len_bits = tzcnt(xor_8_bytes);
+    len = len_bits / 8;
+  } else {
+    // Match len up to 16 bytes with SSE2, up to 32 bytes with AVX2.
+    // Can be increased up to 64 bytes by combining masks: bits_eq0 + (bits_eq1 << 16) + ...
+    memcpy(&match_16_bytes, dict + match_pos, 16);
+    bytes_eq = pcmpeqb(src_16_bytes, match_16_bytes);  // byte 0xFF for equal bytes
+    bits_eq = pmovmskb(bytes_eq);  // bit 1 for equal bytes
+    bits_noteq = ~ bits_eq;  // bit 0 for equal bytes
+    len = tzcnt(bits_noteq);
+  }
+
+  output[0] = len;
+  output[1] = match_pos;
+  if (EQUALLY_LIKELY(len > prev_len))  output += 2, prev_len = len;  // 4 commands: CMP+ADD+CMOV+CMOV
+}
+
+hash_table[hash_cell][0] = cur_pos;
+```
+
+
+## Single cell with caching
+
+Go back to the simplest code and extend it with caching
 (it may be useful to replace online fetch from the dictionary with prefetch from HT, see Lazy case):
 ```C
 // Note: one line per CPU command
@@ -95,10 +135,10 @@ The main difference from 2-byte case is to keep bits from `crc` in the hash tabl
 
 
 
-## Single len with multiple cells
+## Multiple cells for a single len, with caching
 
-With a little help from SIMD this case
-can be implemented almost as easily (and work almost as fast) as in the previous case.
+With a little help from SIMD this case can be implemented
+almost as easily (and work almost as fast) as the single-cell case.
 The key point is that we need to handle only one length, so we can bail out
 on the first successful match. By filtering the hash table on e.g. 8 bits
 of the hash value, we can ensure that less than 1/256 of potential matches
