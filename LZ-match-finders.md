@@ -163,10 +163,30 @@ We should prefetch HT data for 10 positions, and dictionary data for another 10 
 they will occupy a few KB of L1$. This changes usage of L1$ from "place where most frequent data reside"
 to "transient space for data read from RAM and slower caches".
 
-For higher search lengths and high-compressible data, 12 KB of L1$ may become not enough.
+For higher search lengths and high-compressible data, 12 KB of L1$ may be insufficient.
 We can further optimize data access by prefetching data into L2 (or L3?) cache 10-20 positions ahead
-and then prefetching them into L1$ just 1 or 2 positions prior to actual usage.
+and then prefetching them into L1$ just 1 or 2 positions before actual usage.
 
 
-## Prefetching for lazy/greedy parsing
+## Prefetching for lazy parsing
 
+Match finder for lazy parsing is latency-bound (if the dictionary is large enough).
+It's because we search only for some positions and the next position to search is determined
+only when we have found the best match in the current one.
+
+Lazy parsing still processes positions inside matches, but only inserts data into hash tables.
+This means that hash table cells can be prefetched in the same way as for optimal parsing,
+but we may need to increase prefetch distance according to faster overall processing.
+
+The real problem, however, is prefetching the dictionary data for match candidates.
+The best we can do is to shift it to the moment we computed the best match for the current position:
+1. next_pos = cur_pos + best_match.len
+2. Extract match candidates for next_pos and next_pos+1
+3. Prefetch dictionary at these candidate positions
+4. Encode the best_match
+5. Update hash tables at pos=cur_pos..next_pos-1, while prefetching them for each pos+20
+6. Extract match candidates for next_pos and next_pos+1 again, because they may have changed by updates
+7. Find a new best_match and go 1
+
+We can try to optimize 6 by reusing already found match candidates for the lowest MF layer,
+while extending the best match from the previous MF layer.
