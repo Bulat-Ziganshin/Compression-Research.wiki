@@ -181,7 +181,7 @@ but we may need to increase prefetch distance according to faster overall proces
 The real problem, however, is prefetching the dictionary data for match candidates.
 The best we can do is to shift it to the moment we computed the best match for the current position:
 1. next_pos = cur_pos + best_match.len
-2. Extract match candidates for next_pos and next_pos+1
+2. Extract match candidates for next_pos, next_pos+1... till we found at least one
 3. Prefetch dictionary at these candidate positions
 4. Encode the best_match
 5. Update hash tables at pos=cur_pos..next_pos-1, while prefetching them for each pos+20
@@ -190,3 +190,12 @@ The best we can do is to shift it to the moment we computed the best match for t
 
 We can try to optimize 6 by reusing already found match candidates for the lowest MF layer,
 while extending the best match from the previous MF layer.
+
+On average, we encode one match per 5-15 positions, and hash table updates are more frequent than HT searches.
+This means that HT for lazy parsing should be better optimized for fast updates, even at the cost of slower searches.
+
+With implementation ideally overlapping computations with prefetching, 
+the time required to process one encoded match (i.e. ~10 positions)
+will be kinda `max(MEM latency, 10*update_time + 3*search_time)`
+where MEM latency is defined by the place where
+the required slice of dictionary happened to reside (RAM/L3$/...).
