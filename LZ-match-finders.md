@@ -3,12 +3,18 @@ LZ match finders can be classified into two types:
 2. Full (for optimal parsing), where we can (and should) make it throughput-bound, 
 and since they make the most sense with large dictionaries, this means memory bandwidth-bound.
 
+
+# CPU and RAM
+
 To optimize computations, we should use the following (usual) techniques:
 1. ILP and MLP (instruction/memory parallelism). Note that a compiler mostly handles it, 
 except that compilers assume L1 hits, so we have to prefetch larger tables.
 2. Branchless (thus, lots of CMOVs).
 3. SIMD commands and thus SIMD-optimized match search structures.
 
+
+## The Great Memory Wall
+ 
 The worst side of match-finding is the lot of random memory accesses it generates.
 Thus, optimizing for the cache hierarchy of widespread CPUs is very welcome.
 
@@ -17,11 +23,11 @@ Most x86 cpus used today provide at least:
 * 128 KB/thread L2$, with 12-17 cycles latency
 * 1 MB/thread L3$, with 30-50 cycles latency
 
-And then, limited associativity (4..16) reduces effective cache size to 3/4..15/16 of the nominal size.
+Moreover, limited associativity (4..16) reduces effective cache size to 3/4 .. 15/16 of the nominal size.
 
-x86 cache line is 64 bytes, but it seems that data from RAM are always fetched in 128 bytes,
-and even fetching 256 bytes might be 30% faster (in terms of total RAM bandwidth)
-than fetching two 128-byte entries.
+x86 cache lines are 64 bytes long, but data from RAM are always (?) fetched in aligned 128-byte chunks,
+and even fetching 256 aligned bytes might be 30% faster (in terms of total RAM bandwidth)
+than fetching two independent 128-byte chunks.
 OTOH, writing only 64 bytes is PROBABLY faster than writing 128 bytes (but I have to check),
 so it may be advantageous to have e.g. a 256-byte hash table row, of those only 64 bytes are updated at once.
 
@@ -37,6 +43,33 @@ For a 4-wide Skylake-class core, this means 200-400 CPU commands to process one 
 And taking into account the branchless character of our ideal MF, this means that this 200-command limit
 includes everything we may want to optionally do.
 
+
+## Unpredicted jumps
+
+Each incorrectly predicted jump adds about 14 CPU cycles delay, which means a wasted opportunity
+to execute 50-100 commands. The hit may be even larger if the jump depends on the long command chain,
+but perhaps it may be less if it's preceded by commands depending on long chains (because the jump
+may be executed earlier in this case). To get most of the RAM/cache bandwidth,
+such a jump should be preceded and immediately followed by loads/prefetches of useful data.
+
+For lazy/greedy parsing, two unpredicted jumps per recorded match seems almost inevitable,
+switching the execution between two modes - searching for a match and mere indexing.
+But we can fool the system by snapshotting the necessary HT rows in the indexing loop:
+```
+for(i=0; i<256; i++) {
+  cur_pos = base_pos + i;
+  hash = hash_fn(cur_pos);
+  snapshot[i] = HT[hash], optionally filtered by cached bytes (see below);
+  prefetch the dictionary at positions included in snapshot[i];
+  update HT[hash];
+}
+
+for(i=0; i<256;) {
+  cur_pos = base_pos + i;
+  search for a match using snapshot[i];
+  if (match found)  i += match_len;  else i++;
+}
+```
 
 
 # Match finder layers
