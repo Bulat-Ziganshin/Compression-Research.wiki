@@ -1,5 +1,5 @@
 LZ match finders can be classified into two types:
-1. Fast (for greedy/lazy parsing), where we skip over match contents, so they are more latency-bound.
+1. Fast (for greedy/lazy parsing), where we skip over match contents, so it's more latency-bound.
 2. Full (for optimal parsing), where we can (and should) make it throughput-bound, 
 and since they make the most sense with large dictionaries, this means memory bandwidth-bound.
 
@@ -8,6 +8,35 @@ To optimize computations, we should use the following (usual) techniques:
 except that compilers assume L1 hits, so we have to prefetch larger tables.
 2. Branchless (thus, lots of CMOVs).
 3. SIMD commands and thus SIMD-optimized match search structures.
+
+The worst side of match-finding is the lot of random memory accesses it generates.
+Thus, optimizing for the cache hierarchy of widespread CPUs is very welcome.
+
+Most x86 cpus used today provide at least:
+* 16 KB/thread L1$, with 4-5 cycles latency
+* 128 KB/thread L2$, with 12-17 cycles latency
+* 1 MB/thread L3$, with 30-50 cycles latency
+
+And then, limited associativity (4..16) reduces effective cache size to 3/4..15/16 of the nominal size.
+
+x86 cache line is 64 bytes, but it seems that data from RAM are always fetched in 128 bytes,
+and even fetching 256 bytes might be 30% faster (in terms of total RAM bandwidth)
+than fetching two 128-byte entries.
+OTOH, writing only 64 bytes is PROBABLY faster than writing 128 bytes (but I have to check),
+so it may be advantageous to have e.g. a 256-byte hash table row, of those only 64 bytes are updated at once.
+
+Overall, an ideal full match finder should be limited only by RAM bandwidth
+necessary to check all large matches (e.g. >= 7 bytes) having large distances (e.g. > 256 KB).
+And since a modern (4-16 core) desktop x86 CPU can make 100-300 million/second of random RAM accesses,
+it should be able to process about 100-300 MB/s in an ideal full match finder,
+which means ~25 MB/s per core, or 100-200 CPU cycles per byte (at 2.5-5 GHz).
+
+A single core can do only 50-100 Maccess/sec, so it can process only about 50-100 MB/s,
+which means that for a single-threaded match finder, we have only 50-100 CPU cycles per byte (at 4-5 GHz).
+For a 4-wide Skylake-class core, this means 200-400 CPU commands to process one dictionary position.
+And taking into account the branchless character of our ideal MF, this means that this 200-command limit
+includes everything we may want to optionally do.
+
 
 
 # Match finder layers
@@ -23,7 +52,7 @@ These layers, except for the last one, are almost uniform, parameterized only by
 and actually, SIMD makes using more cells per HV much more desirable.
 
 
-# MF implementations
+# Simple match finders
 
 We can write pretty generic code for 3 typical cases (single cell per multiple lengths is meaningless),
 plus another generic code for the last layer, and then count the number of CPU commands in the entire MF.
@@ -98,7 +127,7 @@ hash_table[hash_cell][0] = cur_pos;
 ```
 
 
-## Caching
+# Caching match finders
 
 We can save a few bytes (or even a few bits) of the data or hash value
 in an HT cell, which allows quickly filtering cells for potential matches.
@@ -139,7 +168,7 @@ to completely avoid going out, except for the largest matches (e.g. >=7 bytes) o
 
 
 
-## Single cell with caching
+## Single cell
 
 Go back to the simplest code and extend it with caching
 (it may be useful to replace online fetch from the dictionary with prefetch from HT, see Lazy case):
@@ -176,7 +205,7 @@ The main difference from 2-byte case is to keep bits from `crc` in the hash tabl
 
 
 
-## Multiple cells for a single len, with caching
+## Multiple cells for a single len
 
 With a little help from SIMD this case can be implemented
 almost as easily (and work almost as fast) as the single-cell case.
@@ -324,7 +353,7 @@ the required slice of dictionary happened to reside (RAM/L3$/...).
 
 A quick-and-dirty variant:
 - either 8-cells-by-row for 3+4 bytes
--     or 4-cell 3-byte plus 4-cell 4-byte
+- or 4-cell 3-byte plus 4-cell 4-byte
 - and 16-64 cells 5+-byte
 
 Smaller lengths should be served entirely from L3$.
