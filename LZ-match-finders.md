@@ -98,6 +98,47 @@ hash_table[hash_cell][0] = cur_pos;
 ```
 
 
+## Caching
+
+We can save a few bytes (or even a few bits) of the data or hash value
+in an HT cell, which allows quickly filtering cells for potential matches.
+
+There are two basic approaches:
+1. Split 4 bytes of the cell between match_pos and bits from dict/HV
+2. Use 4 bytes for match_pos and another 1-4 bytes for cached data
+
+In the first case, if we keep only part of match_pos bits, we have
+to reconstruct its value using cur_pos:
+`match_pos < (cur_pos & MASK) ?  (cur_pos & ~MASK) + match_pos : (cur_pos & ~MASK) + match_pos - (MASK+1)`
+
+Also, we can choose between:
+1. Partial caching (it's only a hint and we have to check it against the dictionary)
+2. Full caching (the cached value has enough data to accept the match)
+
+Full caching allows us to avoid fetching match bytes from the dictionary,
+but it may be false. We should mark unused entries in the hash table,
+e.g. by setting match_pos = 0 both during the initialization and 
+during shifting the dictionary when the same match_pos values can be reused
+for new dictionary data.
+
+Full caching can be made either:
+1. Trivial - just keep all the necessary bytes, e.g. 2 bytes of match_pos and 2 bytes of data for 2-byte MF.
+2. Smart - use a reversible hash from N to N bytes. Split the hash value between
+the HT row number and extra bits saved in the cache. E.g.
+`hash = crc32(4 bytes); ht_row = lower 17 bits of hash; cached_value = higher 15 bits of hash;`
+
+Aside from bits necessary to quickly filter potential matches,
+the cached value may keep extra bytes allowing to extend the match.
+E.g. a cell may include 32 bits of match_pos, 8 bits for filtering, and 3 extra bytes
+allowing to quickly predict match size from N to N+3 bytes.
+Or, with smart full caching, it may be 24 bits for match_pos, 16 bits to fully check 4-byte matches,
+and another 3 bytes to extend these matches up to 7 bytes - all without going to the dictionary!
+
+Overall, match finders should be configured with caching in a way that allows
+to completely avoid going out, except for the largest matches (e.g. >=7 bytes) on the last MF layer.
+
+
+
 ## Single cell with caching
 
 Go back to the simplest code and extend it with caching
@@ -275,3 +316,19 @@ the time required to process one encoded match (i.e. ~10 positions)
 will be kinda `max(MEM latency, 10*update_time + 3*search_time)`
 where MEM latency is defined by the place where
 the required slice of dictionary happened to reside (RAM/L3$/...).
+
+
+
+# The entire pipeline
+## Optimal parsing
+
+A quick-and-dirty variant:
+- either 8-cells-by-row for 3+4 bytes
+-     or 4-cell 3-byte plus 4-cell 4-byte
+- and 16-64 cells 5+-byte
+
+Smaller lengths should be served entirely from L3$.
+In particular, avoid probing dict with offsets > 256K
+(either by full caching or artificially replacing large offsets with a small one).
+
+
