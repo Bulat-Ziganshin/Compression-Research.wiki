@@ -202,10 +202,122 @@ we should revert the logic and just drop the unused part of the step 1 computati
 
 We can also choose any other N:N, N:N+1, or N:N-1 combination,
 but 1:1 or 2:1 seems like the optimal choice.
-This way, we will make 1-2 iterations per position on average.
+This way, we will average 1-2 iterations per position.
 
 1. move "price[pos] + " after mPrice[i] shuffling
 2. shuffle matchPrice[i] on precomputing, storing it as SIMD words, aligned with simdPrice[pos]
 3. main loop over matchPrice[] SIMD words, loading curPos and baseLen from parallel arrays
 4. UNRLE loop storing 1-4 SIMD words per each match candidate,
      plus 9999 before MIN_MATCH and after maxMatchLen
+
+But this main loop still suffers from store-to-load forwarding delays.
+While for the literal run price calculation we can preload priceAt[pos] two iterations earlier,
+saving priceAt[] SIMD word and loading it again in the next iteration
+makes the iteration speed latency-bound (latency = forwarding + simdMin).
+
+To combat it, we may process 2..4 SIMD words from matchPrice[] per main loop iteration,
+spreading the delay over larger useful work. To avoid extra work,
+we should combine matchPrice[] SIMD words into 2..4-packs with known properties.
+
+One approach is to make each pack from SIMD words belonging to the same pos.
+This way, 4-pack on 8-wide SIMD allows us to process in a single iteration any position
+having only matches up to 27 bytes, bringing us to the desired ~~500 MB/s speed.
+In this code, we will load 4 consecutive SIMD words from priceAt[], another 4 from matchPrice[],
+and other corresponding vars like runLengthAt[], combine them, and store the results
+back to *At arrays. The latency between iterations is defined by the load-min-store
+sequence which is about 8 cycles, resulting in the 500 MB/s speed.
+It has another nice property - by speeding up the heaviest case, it makes
+optimal parsing more "fair".
+
+We can try to make a 4-pack from SIMD words of 4 consecutive positions,
+thus processing up to 4 positions per iteration (with the average pretty close to 4),
+but we will have to update the literal run prices after the first 2,
+so essentially it will be 2 iterations of the 2-pack loop.
+
+So, let's start with the basic 2-pack loop, processing 2 consecutive positions,
+and updating the *same* priceAt[] SIMD word for both of them.
+This approach has an outstanding property - we never go back,
+which means that we can completely avoid reloading priceAt[].
+This means no more forwarding latencies and a few less loads.
+Unfortunately, this applies only to the SIMD department, we still have to reload runLengthAt[]
+for the literal run pricing and then somehow update priceAt[] with a lower price.
+
+So, we can make a large iteration over a single SIMD word like that:
+0. Load SIMD registers with prices and other data for pos..pos+7
+1. Update SIMD registers with matches starting at pos-2 and pos-1
+2. Update SIMD registers with literals at pos and pos+1 (these prices don't depend on matches starting at pos-2 and pos-1)
+3. Update SIMD registers with matches starting at pos and pos+1
+...
+7. Update SIMD registers with matches starting at pos+4 and pos+5
+8. Update SIMD registers with literals at pos+6 and pos+7
+9. Save the data from SIMD registers (loaded at step 0) to memory
+
+This code moves us 8 positions forward with just a few unnecessary loads and stores,
+and minimizes latencies by relying on register moves rather than store-to-load forwarding.
+It would easily process 1 GB/sec, if not having a tiny drawback -
+it handles only matches starting in the *same* SIMD word.
+
+If we have longer matches, this code needs to be run twice or more on the same SIMD word,
+updating it first with candidates starting in earlier SIMD words.
+On these extra runs, updating prices with litRuns is useless (but doesn't hurt),
+while the base price for each match candidate word should be loaded from the memory
+(instead of extracted from SIMD register), so a universal code
+dealing with both cases should do both operations and combine their result with CMOV.
+For most positions, two runs over the same SIMD word (first updating with matches starting
+in earlier SIMD words, a second with matches starting in the current word) should be enough.
+
+Alternatively, we can make a combined iteration, that first applies N SIMD words
+with matches starting in earlier words (base prices are loaded strictly from memory,
+litRun prices aren't computed), then 8 SIMD words with matches starting in the current SIMD word.
+N can be any number, it should be chosen to get the best performance.
+Or we can go deeper and combine N light updates (only from previous SIMD words, no litRun pricing)
+with 8 heavy updates (either from current or earlier words, with litRun pricing).
+
+We can combine two of our best ideas - make a huge iteration processing match candidates
+from 8 positions pos-2..pos+5, and apply e.g. 4 SIMD aligned words with matches per position.
+This allows to process matches up to 27..34 bytes (depending on the match start position).
+If any match at these positions (pos-2..pos+5) is longer than supported
+- take care of the situation with a conditional branch.
+
+This approach will make the main loop very simple and deterministic.
+Processing of a single position P:
+```
+// take care of litRun price...
+
+basePrice = priceAt[P]; // load from memory for P<pos or from current SIMD register for P>=pos
+simdBasePrice = broadcast(basePrice);
+
+for i=0..3:
+  simdMatchPrices = simdLoad(alignedMatchPricesFor[P] + i);
+  simdNewPrice = simdBasePrice + simdMatchPrices;
+  mask = simdCmp(pricesAt[i], simdNewPrice);
+  pricesAt[i] = select(mask, pricesAt[i], simdNewPrice);
+  otherVarsAt[i] = select(mask,...);
+```
+
+
+## The final variant
+
+All in all, I think that we should start with the following approach
+- one iteration includes 8 positions, with 2 SIMD words processed per position.
+It will directly handle match lengths up to 11..18 bytes.
+If any of these positions have longer matches, we make another pass operating in "long" mode
+(selected by CMOV operations in the generic iteration code).
+In this mode, we don't need to update litRun-based prices,
+and basePrice for each position is loaded from memory rather than SIMD register.
+One pass in long mode processes 16 more lengths for each of 8 positions,
+and I expect that 80% of blocks (i.e. 8 adjacent positions) will be handled with one pass,
+80% of the remaining blocks with two passes, and so on.
+
+There are two ways to handle it - either we keep the same SIMD words in registers,
+processing any match candidates ending up at these 8 positions, then write the first set
+of SIMD registers to memory, move data from the second set to the first one,
+set prices in the second set to 9999, and start to process the next 8 positions.
+This approach is more efficient (no need to load SIMD sets from memory),
+but requires sorting the match candidates by the end of the match position (i.e. matchStart+matchLen).
+We should do the reordering at the preprocessing stage, running a limited-depth bubble sort.
+
+Another way is simpler - we keep data ordered by the match start,
+but extra main loop passes will write to higher memory addresses.
+So, at the start of each pass, we have to load SIMD registers from memory,
+making speed somewhat more dependent on the forwarding latency.
