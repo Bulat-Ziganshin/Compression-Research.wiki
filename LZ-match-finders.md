@@ -1,20 +1,20 @@
 LZ match finders can be classified into two types:
 1. Fast (for greedy/lazy parsing), where we skip over match contents, so it's more latency-bound.
-2. Full (for optimal parsing), where we can (and should) make it throughput-bound, 
+2. Full (for optimal parsing), where we can (and should) make it throughput-bound,
 and since they make the most sense with large dictionaries, this means memory bandwidth-bound.
 
 
 # CPU and RAM
 
 To optimize computations, we should use the following (usual) techniques:
-1. ILP and MLP (instruction/memory parallelism). Note that a compiler mostly handles it, 
+1. ILP and MLP (instruction/memory parallelism). Note that a compiler mostly handles it,
 except that compilers assume L1 hits, so we have to prefetch larger tables.
 2. Branchless (thus, lots of CMOVs).
 3. SIMD commands and thus SIMD-optimized match search structures.
 
 
 ## The Great Memory Wall
- 
+
 The worst side of match-finding is the lot of random memory accesses it generates.
 Thus, optimizing for the cache hierarchy of widespread CPUs is very welcome.
 
@@ -179,7 +179,7 @@ Also, we can choose between:
 
 Full caching allows us to avoid fetching match bytes from the dictionary,
 but it may be false. We should mark unused entries in the hash table,
-e.g. by setting match_pos = 0 both during the initialization and 
+e.g. by setting match_pos = 0 both during the initialization and
 during shifting the dictionary when the same match_pos values can be reused
 for new dictionary data.
 
@@ -223,7 +223,7 @@ if (src_bytes == hash_match_bytes) {
     output[0] = 2;
     output[1] = match_pos;
     output += 2;
-  }     
+  }
 }
 
 hash_value = cur_pos << 16;
@@ -273,7 +273,7 @@ if (src_bytes == match_bytes) {
   output[0] = 3;
   output[1] = match_pos;
   output += 2;
-}     
+}
 
 hash_value = cur_pos & 0xFFFFFF;
 hash_value |= src_hash_bits;
@@ -316,7 +316,7 @@ and actual data usage.
 
 It becomes even worse for L3$ and memory loads, e.g. in 50-100 ns of the typical RAM latency a CPU can execute
 about 1000 commands. Note that it doesn't necessarily mean that we are memory-bound!
-It's easily possible that 80% of positions don't have 5+-byte matches at all, and from those who have, 
+It's easily possible that 80% of positions don't have 5+-byte matches at all, and from those who have,
 80% of fetches are served from L3$ due to normal distribution.
 
 But if we don't want to lose time waiting for RAM, we have to overlap the handling of adjacent positions.
@@ -373,7 +373,7 @@ while extending the best match from the previous MF layer.
 On average, we encode one match per 5-15 positions, and hash table updates are more frequent than HT searches.
 This means that HT for lazy parsing should be better optimized for fast updates, even at the cost of slower searches.
 
-With implementation ideally overlapping computations with prefetching, 
+With implementation ideally overlapping computations with prefetching,
 the time required to process one encoded match (i.e. ~10 positions)
 will be kinda `max(MEM latency, 10*update_time + 3*search_time)`
 where MEM latency is defined by the place where
@@ -394,3 +394,79 @@ In particular, avoid probing dict with offsets > 256K
 (either by full caching or artificially replacing large offsets with a small one).
 
 
+
+# New, streamlined description
+
+An LZ match finder algorithm is made of these steps:
+* LookupHT: fetch the hash table row for the current pos
+* --- Memory Wall ---
+* FilterHT: filter the HT row for potential matches
+* UpdateHT: add current pos to the HT row
+* LookupDict: fetch dictionary data of the potential matches
+* --- Memory Wall ---
+* CheckDict: compute the potential match lengths and save the "best" matches found
+
+It has the following specifics:
+* The memory wall between some steps. To solve it, we should make a pipeline of 3 stages,
+interleaving e.g. processing of pos at stage1, pos-10 at stage2, and pos-20 at stage3,
+if we choose DISTANCE==10 between the stages.
+Data between stages should be passed via a circular buffer holding data for the last DISTANCE positions.
+Lookups should be done by prefetchXX CPU commands to avoid ROB overflows.
+Sometimes, the CheckDict step (and the corresponding memory wall) can be completely avoided
+by keeping more data in the HT "cache" bytes.
+* The processing pace differs. HT steps are made once per position, while Dict steps are made once per checked match.
+It may be a lesser problem for LookupDict (just one prefetch command).
+However, CheckDict performs 10 times more work, so it will be advantageous
+to make a loop over match candidates rather than dictionary positions.
+* Greedy/lazy parsing search matches only at ~~10-20% positions, which calls for a different pipeline organization:
+  * Approach 1: combine a loop with full iterations (i.e. all the steps above), searching for the next match,
+and a loop with update-only iterations (only LookupHT and UpdateHT), skipping over the recorded match contents.
+It will cost us 2 unpredicted jumps per encoded match.
+Unfortunately, it allows neither making a separate pipeline stage for CheckDict nor running CheckDict at its own pace,
+making this approach inefficient for larger dictionaries (RAM latency will be a hard limit)
+and deeper searches (too much work wasted).
+It may be fine for L3$-only operation (10-20 ns between the recorded matches),
+and with artificial restrictions on the search depth (e.g. check only the first 2 "good" candidates).
+  * Approach 2: Run the pipeline with the first two stages over all positions.
+Run another loop over match candidates in match positions.
+Switch between these loops once per ~~1000 positions
+The drawback of this approach is the extra work of filtering matches for all positions,
+although later we will check matches only for 10-20% of them.
+We can diminish it by using SIMD and simplifying the filtering code (moving more work to the next stage).
+With AVX2, the filtering may cost about ROWSIZE/2 CPU cycles per position (== 16 CPU commands per SIMD word),
+i.e. 1 GB/s for 8-wide HT.
+Another drawback is the useless memory traffic (again, only 10-20% of requested data will be actually used),
+which limits its practical usage to L3$-only compression.
+
+Greedy parsing, approach 1, may look like:
+```C
+// We suppose that 10 iterations of the small loop are enough to deliver data from L3$,
+// and the same is true for 2 iterations of the large loop.
+// It seems that the speed will be the same as ZSTD -5 with equal settings.
+// To make it faster, we may employ a caching match finder
+// with SIMD-accelerated filtering, which returns only one, the best match candidate to check.
+
+// Search for a match
+while(pos < buf_end) {  // ~20+11*ROWSIZE CPU commands/pos
+  LookupHT(pos+10);     // 16 commands
+  LookupDict(pos+2); // lookup Dict for all matches recorded in the HT row (3*ROWSIZE commands)
+  UpdateHT(pos);
+  CheckDict(pos); // compute match candidate sizes and choose the best one (8*ROWSIZE commands)
+  if (match_found)      // 4 commands
+    break;
+  EncodeLit(buf[pos]);
+}
+
+EncodeMatch(pos, match_len, match_offset);  // ~8 commands/match found
+match_end = pos + match_len;
+
+// Prefetch HT+dictionary for the next match search (2*3*ROWSIZE commands/match found)
+LookupDict(match_end);
+LookupDict(match_end+1);
+
+// Skip the current match contents (~16 commands/pos)
+while(pos < match_end) {
+  LookupHT(pos+10);
+  UpdateHT(pos);
+}
+```
