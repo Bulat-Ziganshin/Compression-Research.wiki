@@ -470,3 +470,36 @@ while(pos < match_end) {
   UpdateHT(pos);
 }
 ```
+
+A better-streamlined version:
+```
+// Once we computed the current match size, we can start processing of the next match
+// 1. Find the first pos where any match candidate occurs
+next_match_pos = cur_pos + match_len;
+for pos = next_match_pos .. next_match_pos+7:
+  match_tags &&= match_cached_bytes(pos)
+
+// 2. The first pos where any cached byte matches, and probably the position of the next match
+next_match_pos += lzcnt(match_tags) / 8
+prefetch(dict for all positions in the hash row for the next_match_pos)
+
+// 3. Update HT for all positions in-between
+for pos = cur_pos .. next_match_pos-1:
+  UpdateHT(pos)
+  PrefetchHT(pos+16)
+cur_pos = next_match_pos
+
+// 4. Find the best match at the cur_pos
+
+// 5. We are almost done
+if UNLIKELY (best_match_len < 3):
+  A slow loop performing CheckCandidates(pos) + UpdateHT(pos) + PrefetchHT(pos+16) till a match is finally found
+```
+
+This code does just one unpredicted jump per match,
+nicely overlapped with the only L3$-waiting moment.
+So, the worst case is L3$ latency (30-50 CPU cycles) overlapped with the HT update loop,
+followed by 8 match size computations at next_match_pos (~24 cycles),
+followed by HT probing operations for the next 8 positions (~16 cycles).
+It's ~80 CPU cycles total per one match, e.g. ~8 positions,
+i.e. ~10 CPU cycles/byte = 400 MB/s for the whole greedy parser.
